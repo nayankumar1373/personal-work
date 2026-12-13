@@ -1,0 +1,2 @@
+import { chatScreen } from './_chat.js';
+export default (ctx) => chatScreen({ ctx, mode: 'tutor', endpoint: '/api/tutor/chat', docType: null, bodyKey: 'message', title: 'AI Tutor', sub: 'A patient tutor that explains step by step.', placeholder: 'Ask your tutor anything...', suggestions: ['Explain normalization simply', 'What is the difference between a stack and a queue?', 'Solve 12 * (3 + 4)'] });
