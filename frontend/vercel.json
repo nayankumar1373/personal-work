@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://edunexa-backend-kappa.vercel.app/api/:path*"
+    }
+  ]
+}
