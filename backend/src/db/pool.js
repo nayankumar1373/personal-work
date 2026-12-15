@@ -40,7 +40,14 @@ function createDb(config) {
     }
   }
 
-  const ping = async () => (await pool.query('SELECT 1 AS ok')).rows[0].ok === 1;
+  const ping = const ping = async () => {
+  try {
+    return (await pool.query('SELECT 1 AS ok')).rows[0].ok === 1;
+  } catch (err) {
+    console.error('[DB_PING_ERROR]', err.message);
+    throw err;
+  }
+};
   const close = () => pool.end();
 
   return { query, transaction, ping, close };
