@@ -14,7 +14,7 @@ types.setTypeParser(20, (value) => Number.parseInt(value, 10));
 function createDb(config) {
   const pool = new Pool({
     connectionString: config.databaseUrl,
-    ssl: config.databaseSsl ? { rejectUnauthorized: false } : false,
+    ssl: (config.databaseSsl || process.env.VERCEL) ? { rejectUnauthorized: false } : false,
     max: 10,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,
