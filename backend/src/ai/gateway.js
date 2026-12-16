@@ -1,12 +1,14 @@
 'use strict';
-// AI Gateway: one place that talks to the AI provider (Gemini) and falls back to the
-// offline engine when no key is configured or the provider fails.
+// AI Gateway: talks to Gemini with full multilingual support + multimodal OCR extraction,
+// and falls back to the offline engine when no key is configured or the provider fails.
 const gemini = require('./gemini');
 const local = require('./local');
 const { sampleText } = require('./text');
 const { E } = require('../core/errors');
 
 const clean = (s, max) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+
+const LANG_RULE = 'Detect the user\'s input language (such as Bengali, English, Hindi, Arabic, Spanish, etc.) and write your entire response in that same language unless explicitly asked to translate or use another language.';
 
 function createGateway({ config, db, logger = console, fetchImpl }) {
   const enabled = Boolean(config.geminiApiKey);
@@ -53,6 +55,31 @@ function createGateway({ config, db, logger = console, fetchImpl }) {
     enabled,
     model: models[0],
 
+    /** Extracts text (OCR) from scanned PDFs or images using Gemini Vision. */
+    async extractTextFromFile({ userId, buffer, mimeType }) {
+      if (!enabled || !buffer) return '';
+      try {
+        const base64Data = Buffer.from(buffer).toString('base64');
+        const r = await ask({
+          system: 'You are an accurate OCR and document extraction engine supporting all languages (including Bengali, English, Hindi, Arabic, etc.). Extract all readable text faithfully in its original language(s), preserving headings, lists, and tables in clean text/Markdown without adding commentary.',
+          contents: [{
+            role: 'user',
+            parts: [
+              { inlineData: { mimeType, data: base64Data } },
+              { text: 'Extract all text from this document/image accurately.' },
+            ],
+          }],
+          temperature: 0.1,
+        });
+        await logCall(userId, 'ocr_extract', true, r);
+        return r.text || '';
+      } catch (err) {
+        await logCall(userId, 'ocr_extract', false);
+        logger.error(`[ai] OCR extraction failed: ${err.message}`);
+        return '';
+      }
+    },
+
     async flashcards({ userId, chunks, text, topic, count }) {
       const material = text || (chunks && sampleText(chunks));
       return run({
@@ -60,8 +87,8 @@ function createGateway({ config, db, logger = console, fetchImpl }) {
         viaGemini: async () => {
           const src = material ? `Study material:\n"""\n${material}\n"""` : `Topic: ${topic}`;
           const { value, info } = await askJson({
-            system: 'You write accurate flashcards for university students. Use only the given material when it is provided.',
-            contents: [{ role: 'user', parts: [{ text: `${src}\n\nCreate exactly ${count} flashcards. Return JSON: [{"question": string, "answer": string}]. Keep answers under 40 words.` }] }],
+            system: `You write accurate flashcards for university students in any language. ${LANG_RULE} Use only the given material when it is provided.`,
+            contents: [{ role: 'user', parts: [{ text: `${src}\n\nCreate exactly ${count} flashcards. Return JSON: [{"question": string, "answer": string}]. Keep answers under 45 words.` }] }],
           });
           const cards = (Array.isArray(value) ? value : value.flashcards || []).map((c) => ({ question: clean(c.question, 1000), answer: clean(c.answer, 1500) })).filter((c) => c.question && c.answer).slice(0, count);
           need(cards.length, 'no valid cards');
@@ -78,7 +105,7 @@ function createGateway({ config, db, logger = console, fetchImpl }) {
         viaGemini: async () => {
           const src = material ? `Study material:\n"""\n${material}\n"""` : `Topic: ${topic}`;
           const { value, info } = await askJson({
-            system: 'You write fair multiple-choice questions for university students. Exactly one option is correct.',
+            system: `You write fair multiple-choice questions for university students in any language. ${LANG_RULE} Exactly one option is correct.`,
             contents: [{ role: 'user', parts: [{ text: `${src}\n\nCreate exactly ${count} ${difficulty} multiple-choice questions. Return JSON: [{"question_text": string, "options": [4 different strings], "correct_option": 0-3, "explanation": string}]` }] }],
           });
           const qs = (Array.isArray(value) ? value : value.questions || []).map((q) => ({
@@ -101,7 +128,7 @@ function createGateway({ config, db, logger = console, fetchImpl }) {
         viaGemini: async () => {
           const src = material ? `Study material:\n"""\n${material}\n"""` : `Topic: ${topic}`;
           const r = await ask({
-            system: 'You write short, well-structured study notes in Markdown for university students.',
+            system: `You write short, well-structured study notes in Markdown for university students in any language. ${LANG_RULE}`,
             contents: [{ role: 'user', parts: [{ text: `${src}\n\nWrite concise study notes with a title (# heading), short sections, bullet points and key terms in bold.` }] }],
           });
           const heading = r.text.match(/^#\s+(.+)$/m);
@@ -111,16 +138,20 @@ function createGateway({ config, db, logger = console, fetchImpl }) {
       });
     },
 
-    /** Answers from the document chunks (RAG). `hits` are the best chunks for the question. */
+    /** Answers from the document chunks (RAG), including cross-language queries and broad summaries. */
     async answerFromDocument({ userId, feature, question, chunks, hits, history }) {
-      const context = hits.map((h, i) => `[${i + 1}]${h.chunk.page_number ? ` (page ${h.chunk.page_number})` : ''} ${h.chunk.content}`).join('\n\n');
-      const sources = hits.map((h) => ({ chunk_id: h.chunk.chunk_id || null, page: h.chunk.page_number || null, quote: clean(h.chunk.content, 200) }));
+      const activeHits = (hits && hits.length)
+        ? hits
+        : (chunks || []).slice(0, 6).map((chunk) => ({ chunk, score: 0.1 }));
+
+      const context = activeHits.map((h, i) => `[${i + 1}]${h.chunk.page_number ? ` (page ${h.chunk.page_number})` : ''} ${h.chunk.content}`).join('\n\n');
+      const sources = activeHits.map((h) => ({ chunk_id: h.chunk.chunk_id || null, page: h.chunk.page_number || null, quote: clean(h.chunk.content, 200) }));
       return run({
         userId, feature,
         viaGemini: async () => {
-          if (!hits.length) return { data: { text: 'I could not find this in the document. Try asking with words that appear in the material.', sources: [] }, info: {} };
+          if (!activeHits.length) return { data: { text: 'No readable text was found in this document. Please upload a valid document or add text.', sources: [] }, info: {} };
           const r = await ask({
-            system: 'You answer questions using ONLY the numbered context. Cite sources like [1]. If the answer is not in the context, say you could not find it in the document.',
+            system: `You are a multilingual AI study assistant. Answer questions using ONLY the numbered context below, and cite sources like [1]. ${LANG_RULE} Even if the document context is in English (or another language) and the user asks in Bengali (or another language), understand the context and answer clearly in the user's question language. If the answer is genuinely not in the context, politely say so in the user's language.`,
             contents: [
               ...history,
               { role: 'user', parts: [{ text: `Context:\n${context}\n\nQuestion: ${question}` }] },
@@ -137,7 +168,7 @@ function createGateway({ config, db, logger = console, fetchImpl }) {
         userId, feature: 'tutor',
         viaGemini: async () => {
           const r = await ask({
-            system: 'You are a patient AI tutor for university students. Explain step by step in simple English, give a short example, and end with one follow-up question to check understanding.',
+            system: `You are a patient multilingual AI tutor for university students. ${LANG_RULE} Explain step by step in simple, clear language, give a short example, and end with one follow-up question to check understanding.`,
             contents: [...history, { role: 'user', parts: [{ text: message }] }],
           });
           return { data: { text: r.text }, info: r };
@@ -151,7 +182,7 @@ function createGateway({ config, db, logger = console, fetchImpl }) {
         userId, feature: 'instant_answer',
         viaGemini: async () => {
           const r = await ask({
-            system: 'You solve student problems with a clear worked solution: show the steps, then state the final answer in bold.',
+            system: `You solve student problems in any language with a clear worked solution. ${LANG_RULE} Show the steps clearly, then state the final answer in bold.`,
             contents: [{ role: 'user', parts: [{ text: question }] }],
             temperature: 0.2,
           });
@@ -166,7 +197,7 @@ function createGateway({ config, db, logger = console, fetchImpl }) {
         userId, feature: 'project',
         viaGemini: async () => {
           const { value, info } = await askJson({
-            system: 'You suggest realistic course project ideas for university students.',
+            system: `You suggest realistic course project ideas for university students in any language. ${LANG_RULE}`,
             contents: [{ role: 'user', parts: [{ text: `Course: ${course || 'not given'}\nInterests: ${interests || 'not given'}\nSuggest 5 project ideas. Return JSON: [{"title": string, "description": string}]` }] }],
           });
           const ideas = (Array.isArray(value) ? value : value.ideas || []).map((i) => ({ title: clean(i.title, 200), description: clean(i.description, 500) })).filter((i) => i.title).slice(0, 8);
@@ -182,7 +213,7 @@ function createGateway({ config, db, logger = console, fetchImpl }) {
         userId, feature: 'project',
         viaGemini: async () => {
           const { value, info } = await askJson({
-            system: 'You help students structure project reports.',
+            system: `You help students structure project reports in any language. ${LANG_RULE}`,
             contents: [{ role: 'user', parts: [{ text: `Project: ${title}\nCourse: ${course || 'not given'}\nCreate a report outline. Return JSON: [{"title": string, "points": [string]}] with 6 to 8 sections.` }] }],
           });
           const outline = (Array.isArray(value) ? value : value.outline || []).map((s) => ({ title: clean(s.title, 120), points: (s.points || []).map((p) => clean(p, 200)).filter(Boolean).slice(0, 8) })).filter((s) => s.title).slice(0, 12);
@@ -198,7 +229,7 @@ function createGateway({ config, db, logger = console, fetchImpl }) {
         userId, feature: 'project',
         viaGemini: async () => {
           const r = await ask({
-            system: 'You write a first draft of one section of a university project report in clear, formal English. Use Markdown.',
+            system: `You write a first draft of one section of a university project report in clear, formal prose using Markdown. ${LANG_RULE}`,
             contents: [{ role: 'user', parts: [{ text: `Project: ${title}\nSection: ${section}\nOutline: ${JSON.stringify(outline || [])}\nWrite about 250 words.` }] }],
           });
           return { data: { text: r.text }, info: r };
