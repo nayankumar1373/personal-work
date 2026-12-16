@@ -12,8 +12,7 @@ const LANG_RULE = 'Detect the user\'s input language (such as Bengali, English, 
 
 function createGateway({ config, db, logger = console, fetchImpl }) {
   const enabled = Boolean(config.geminiApiKey);
-  const models = [config.geminiModel, 'gemini-2.5-flash', 'gemini-2.0-flash'].filter((m, i, a) => m && a.indexOf(m) === i);
-
+    const models = ['gemini-3.8-flash', 'gemini-flash-latest', config.geminiModel].filter((m, i, a) => m && a.indexOf(m) === i);
   async function logCall(userId, feature, ok, info = {}) {
     try {
       await db.query(

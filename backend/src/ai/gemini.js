@@ -1,8 +1,7 @@
 'use strict';
-// Google Gemini client (REST). Supports both AI Studio (AIza...) and Vertex Express (AQ....) keys.
+// Google Gemini client (REST). Supports AI Studio (AQ.... and AIza...) and Vertex Express keys.
 const AI_STUDIO_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const VERTEX_V1_BASE = 'https://aiplatform.googleapis.com/v1/publishers/google/models';
-const VERTEX_V1BETA1_BASE = 'https://aiplatform.googleapis.com/v1beta1/publishers/google/models';
 
 async function callEndpoint({ url, headers, body, fetchImpl, timeoutMs, model }) {
   const res = await fetchImpl(url, {
@@ -27,9 +26,10 @@ async function callEndpoint({ url, headers, body, fetchImpl, timeoutMs, model })
   return { text, tokens: data.usageMetadata?.totalTokenCount ?? null };
 }
 
-async function generate({ apiKey, models, system, contents, json = false, temperature = 0.4, fetchImpl = fetch, timeoutMs = 30000 }) {
+async function generate({ apiKey, models = [], system, contents, json = false, temperature = 0.4, fetchImpl = fetch, timeoutMs = 30000 }) {
   const key = String(apiKey || '').trim();
-  const modelList = [...new Set([...models, 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.0-flash-001'])].filter(Boolean);
+  const preferred = ['gemini-3.8-flash', 'gemini-flash-latest', ...models.filter((m) => m && !m.startsWith('gemini-2.'))];
+  const modelList = [...new Set(preferred)];
   let lastError;
 
   for (const model of modelList) {
@@ -38,27 +38,18 @@ async function generate({ apiKey, models, system, contents, json = false, temper
     const started = Date.now();
     const encodedModel = encodeURIComponent(model);
 
-    const endpoints = key.startsWith('AQ.')
-      ? [
-          {
+    const endpoints = [
+      {
+        url: `${AI_STUDIO_BASE}/${encodedModel}:generateContent`,
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      },
+      ...(key.startsWith('AQ.')
+        ? [{
             url: `${VERTEX_V1_BASE}/${encodedModel}:generateContent?key=${encodeURIComponent(key)}`,
             headers: { 'Content-Type': 'application/json' },
-          },
-          {
-            url: `${VERTEX_V1BETA1_BASE}/${encodedModel}:generateContent?key=${encodeURIComponent(key)}`,
-            headers: { 'Content-Type': 'application/json' },
-          },
-          {
-            url: `${AI_STUDIO_BASE}/${encodedModel}:generateContent`,
-            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-          },
-        ]
-      : [
-          {
-            url: `${AI_STUDIO_BASE}/${encodedModel}:generateContent`,
-            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-          },
-        ];
+          }]
+        : []),
+    ];
 
     for (const ep of endpoints) {
       try {
@@ -66,6 +57,7 @@ async function generate({ apiKey, models, system, contents, json = false, temper
         return { text: out.text, model, tokens: out.tokens, latencyMs: Date.now() - started };
       } catch (err) {
         lastError = err;
+        if (err.status && err.status !== 404) break;
       }
     }
   }

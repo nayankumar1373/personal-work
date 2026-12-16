@@ -66,7 +66,7 @@ function createApp({ config, db, logger = console }) {
       try {
         const res = await gemini.generate({
           apiKey: rawKey,
-          models: [config.geminiModel || 'gemini-2.5-flash'],
+          models: ['gemini-3.8-flash', 'gemini-flash-latest'],
           contents: [{ role: 'user', parts: [{ text: 'Reply with only the word: WORKING' }] }],
           temperature: 0,
         });
