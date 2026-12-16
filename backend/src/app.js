@@ -7,6 +7,7 @@ const { authenticate, requireRole } = require('./middleware/auth');
 const { rateLimit } = require('./middleware/rateLimit');
 const { createShared } = require('./modules/shared');
 const { createStatic } = require('./core/static');
+const gemini = require('./ai/gemini');
 
 const MODULES = [
   require('./modules/auth/routes'),
@@ -32,7 +33,6 @@ function errorResult(err, requestId, log) {
   });
   if (err instanceof AppError) return wrap(err.status, err.code, err.message, err.details, err.headers);
 
-  // PostgreSQL errors (SQLSTATE codes)
   switch (err && err.code) {
     case '23505': return wrap(409, 'CONFLICT', 'This record already exists');
     case '23503': return wrap(409, 'REFERENCE_ERROR', 'A related record does not exist or is still in use');
@@ -48,11 +48,6 @@ function errorResult(err, requestId, log) {
   return wrap(500, 'INTERNAL_ERROR', 'Something went wrong on the server');
 }
 
-/**
- * Builds the HTTP request handler.
- * Request flow: security headers -> CORS -> JSON body -> router -> middleware -> handler -> JSON response.
- * Every error is caught here, so one bad request can never stop the server.
- */
 function createApp({ config, db, logger = console }) {
   const router = new Router();
   const shared = createShared({ db });
@@ -62,10 +57,24 @@ function createApp({ config, db, logger = console }) {
   const serveStatic = createStatic(config.staticDir);
   const deps = { router, db, config, shared, auth, admin, authLimiter };
 
-  router.get('/api/health', async () => {
+  router.get('/api/health', async (ctx) => {
     let database = 'up';
     try { await db.ping(); } catch { database = 'down'; }
     const rawKey = String(config.geminiApiKey || '').trim();
+    let ai_test = null;
+    if (ctx.query && ctx.query.test_ai === '1' && rawKey) {
+      try {
+        const res = await gemini.generate({
+          apiKey: rawKey,
+          models: [config.geminiModel || 'gemini-2.5-flash'],
+          contents: [{ role: 'user', parts: [{ text: 'Reply with only the word: WORKING' }] }],
+          temperature: 0,
+        });
+        ai_test = { ok: true, model: res.model, reply: res.text };
+      } catch (err) {
+        ai_test = { ok: false, error: err.message };
+      }
+    }
     return {
       status: database === 'up' ? 200 : 503,
       body: {
@@ -73,6 +82,7 @@ function createApp({ config, db, logger = console }) {
         database,
         ai_enabled: Boolean(rawKey),
         ai_key_format: rawKey ? (rawKey.startsWith('AQ.') ? 'vertex_aq' : 'ai_studio') : 'missing',
+        ...(ai_test ? { ai_test } : {}),
         uptime_s: Math.round(process.uptime()),
         version: '0.7.0',
       },
