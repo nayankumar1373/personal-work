@@ -28,7 +28,13 @@ async function callEndpoint({ url, headers, body, fetchImpl, timeoutMs, model })
 
 async function generate({ apiKey, models = [], system, contents, json = false, temperature = 0.4, fetchImpl = fetch, timeoutMs = 30000 }) {
   const key = String(apiKey || '').trim();
-  const preferred = ['gemini-3.8-flash', 'gemini-flash-latest', ...models.filter((m) => m && !m.startsWith('gemini-2.'))];
+  const preferred = [
+    'gemini-3.8-flash',
+    'gemini-3.8-flash-lite',
+    'gemini-flash-lite-latest',
+    'gemini-flash-latest',
+    ...models.filter((m) => m && !m.startsWith('gemini-2.')),
+  ];
   const modelList = [...new Set(preferred)];
   let lastError;
 
@@ -51,15 +57,18 @@ async function generate({ apiKey, models = [], system, contents, json = false, t
         : []),
     ];
 
+    let fatalAuth = false;
     for (const ep of endpoints) {
       try {
         const out = await callEndpoint({ ...ep, body, fetchImpl, timeoutMs, model });
         return { text: out.text, model, tokens: out.tokens, latencyMs: Date.now() - started };
       } catch (err) {
         lastError = err;
-        if (err.status && err.status !== 404) break;
+        if (err.status === 401 || err.status === 403) { fatalAuth = true; break; }
+        if (err.status === 429) break;
       }
     }
+    if (fatalAuth) break;
   }
   throw lastError || new Error('Gemini request failed');
 }
