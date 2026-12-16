@@ -4,6 +4,7 @@ const { E } = require('../../core/errors');
 const { parse, parseId, parsePagination, paged, z } = require('../../core/validate');
 const { buildChunks } = require('../../ai/text');
 const { fetchWebText } = require('../../utils/webtext');
+const { createGateway } = require('../../ai/gateway');
 
 const url = z.string({ required_error: 'url is required' }).trim().max(2000).url('Enter a valid URL')
   .refine((v) => /^https?:\/\//i.test(v), 'URL must start with http or https');
@@ -16,6 +17,8 @@ const schemas = {
   upload: z.object({
     text: bodyText.optional(),
     pages: pages.optional(),
+    file_base64: z.string().max(4_500_000).optional(),
+    mime_type: z.string().max(100).optional(),
     title,
     source_type: z.enum(['pdf', 'image'], { errorMap: () => ({ message: 'source_type must be pdf or image' }) }),
     storage_url: z.string().trim().min(1, 'storage_url is required').max(1000),
@@ -28,7 +31,6 @@ const schemas = {
 
 const COLUMNS = `document_id, title, source_type, storage_url, source_url, file_size_kb, status, uploaded_at`;
 
-/** Returns the YouTube video id, or null if the link is not a YouTube video. */
 function youtubeId(link) {
   let u;
   try { u = new URL(link); } catch { return null; }
@@ -41,8 +43,9 @@ function youtubeId(link) {
   return null;
 }
 
-module.exports = function documentRoutes(router, { db, shared, auth }) {
-  /** Stores the document and, when text is given, its text chunks (used by chat, flashcards, quiz and notes). */
+module.exports = function documentRoutes(router, { db, config, shared, auth }) {
+  const ai = createGateway({ config, db });
+
   async function insert(userId, values) {
     const chunks = buildChunks({ text: values.text, pages: values.pages });
     return db.transaction(async (q) => {
@@ -65,16 +68,29 @@ module.exports = function documentRoutes(router, { db, shared, auth }) {
     });
   }
 
-  // POST /api/documents/upload  (UC-05)
-  // The browser uploads the file to Supabase Storage; this endpoint registers it
-  // and enforces the plan's file-size limit (FR-23, NFR-10).
+  // POST /api/documents/upload (Supports PDF, Scanned PDF OCR, Images OCR, DOCX, PPTX, TXT, MD, CSV)
   router.post('/api/documents/upload', auth, async (ctx) => {
     const input = parse(schemas.upload, ctx.body);
     const plan = await shared.getPlan(ctx.user.id);
     if (input.file_size_kb > plan.max_file_mb * 1024) {
       throw E.tooLarge('FILE_TOO_LARGE', `The ${plan.plan_name} plan allows files up to ${plan.max_file_mb} MB`);
     }
-    return created(await insert(ctx.user.id, input));
+
+    let finalText = input.text || '';
+    const hasPages = Array.isArray(input.pages) && input.pages.some((p) => p.text && p.text.trim().length > 0);
+
+    if (!hasPages && finalText.trim().length < 20 && input.file_base64) {
+      const buffer = Buffer.from(input.file_base64, 'base64');
+      const mimeType = input.mime_type || (input.source_type === 'image' ? 'image/jpeg' : 'application/pdf');
+      const extracted = await ai.extractTextFromFile({ userId: ctx.user.id, buffer, mimeType });
+      if (extracted && extracted.trim().length >= 5) {
+        finalText = extracted.trim();
+      } else {
+        throw E.unprocessable('NO_READABLE_TEXT', 'Could not extract readable text from this file. Please try a clearer image or document.');
+      }
+    }
+
+    return created(await insert(ctx.user.id, { ...input, text: finalText }));
   });
 
   // POST /api/documents/youtube
@@ -101,7 +117,7 @@ module.exports = function documentRoutes(router, { db, shared, auth }) {
     }));
   });
 
-  // GET /api/documents?type=&page=&limit=
+  // GET /api/documents
   router.get('/api/documents', auth, async (ctx) => {
     const { type } = parse(schemas.list, ctx.query);
     const pg = parsePagination(ctx.query);
@@ -125,7 +141,7 @@ module.exports = function documentRoutes(router, { db, shared, auth }) {
     return ok(rows[0]);
   });
 
-  // GET /api/documents/:id/chunks : the stored text (first 60 pieces)
+  // GET /api/documents/:id/chunks
   router.get('/api/documents/:id/chunks', auth, async (ctx) => {
     const id = parseId(ctx.params.id);
     const own = await db.query('SELECT 1 FROM documents WHERE document_id = $1 AND user_id = $2', [id, ctx.user.id]);
@@ -146,7 +162,7 @@ module.exports = function documentRoutes(router, { db, shared, auth }) {
     return ok(rows[0]);
   });
 
-  // DELETE /api/documents/:id  (chunks are removed by ON DELETE CASCADE; sets, quizzes, notes and chats keep their data)
+  // DELETE /api/documents/:id
   router.delete('/api/documents/:id', auth, async (ctx) => {
     const { rowCount } = await db.query('DELETE FROM documents WHERE document_id = $1 AND user_id = $2',
       [parseId(ctx.params.id), ctx.user.id]);
