@@ -1,12 +1,12 @@
 'use strict';
-// Google Gemini client (REST). Supports AI Studio (AQ.... and AIza...) and Vertex Express keys.
+// Google Gemini client (REST) for Google AI Studio keys (AQ.... and AIza...).
 const AI_STUDIO_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
-const VERTEX_V1_BASE = 'https://aiplatform.googleapis.com/v1/publishers/google/models';
 
-async function callEndpoint({ url, headers, body, fetchImpl, timeoutMs, model }) {
+async function callModel({ apiKey, model, body, fetchImpl, timeoutMs }) {
+  const url = `${AI_STUDIO_BASE}/${encodeURIComponent(model)}:generateContent`;
   const res = await fetchImpl(url, {
     method: 'POST',
-    headers,
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -30,10 +30,9 @@ async function generate({ apiKey, models = [], system, contents, json = false, t
   const key = String(apiKey || '').trim();
   const preferred = [
     'gemini-3.8-flash',
-    'gemini-3.8-flash-lite',
     'gemini-flash-lite-latest',
     'gemini-flash-latest',
-    ...models.filter((m) => m && !m.startsWith('gemini-2.')),
+    ...models.filter((m) => m && !m.startsWith('gemini-2.') && m !== 'gemini-3.8-flash-lite'),
   ];
   const modelList = [...new Set(preferred)];
   let lastError;
@@ -42,33 +41,13 @@ async function generate({ apiKey, models = [], system, contents, json = false, t
     const body = { contents, generationConfig: { temperature, ...(json ? { responseMimeType: 'application/json' } : {}) } };
     if (system) body.systemInstruction = { parts: [{ text: system }] };
     const started = Date.now();
-    const encodedModel = encodeURIComponent(model);
-
-    const endpoints = [
-      {
-        url: `${AI_STUDIO_BASE}/${encodedModel}:generateContent`,
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      },
-      ...(key.startsWith('AQ.')
-        ? [{
-            url: `${VERTEX_V1_BASE}/${encodedModel}:generateContent?key=${encodeURIComponent(key)}`,
-            headers: { 'Content-Type': 'application/json' },
-          }]
-        : []),
-    ];
-
-    let fatalAuth = false;
-    for (const ep of endpoints) {
-      try {
-        const out = await callEndpoint({ ...ep, body, fetchImpl, timeoutMs, model });
-        return { text: out.text, model, tokens: out.tokens, latencyMs: Date.now() - started };
-      } catch (err) {
-        lastError = err;
-        if (err.status === 401 || err.status === 403) { fatalAuth = true; break; }
-        if (err.status === 429) break;
-      }
+    try {
+      const out = await callModel({ apiKey: key, model, body, fetchImpl, timeoutMs });
+      return { text: out.text, model, tokens: out.tokens, latencyMs: Date.now() - started };
+    } catch (err) {
+      lastError = err;
+      if (err.status === 401 || err.status === 403) break;
     }
-    if (fatalAuth) break;
   }
   throw lastError || new Error('Gemini request failed');
 }
