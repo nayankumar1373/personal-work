@@ -65,7 +65,18 @@ function createApp({ config, db, logger = console }) {
   router.get('/api/health', async () => {
     let database = 'up';
     try { await db.ping(); } catch { database = 'down'; }
-    return { status: database === 'up' ? 200 : 503, body: { status: database === 'up' ? 'ok' : 'degraded', database, uptime_s: Math.round(process.uptime()), version: '0.7.0' } };
+    const rawKey = String(config.geminiApiKey || '').trim();
+    return {
+      status: database === 'up' ? 200 : 503,
+      body: {
+        status: database === 'up' ? 'ok' : 'degraded',
+        database,
+        ai_enabled: Boolean(rawKey),
+        ai_key_format: rawKey ? (rawKey.startsWith('AQ.') ? 'vertex_aq' : 'ai_studio') : 'missing',
+        uptime_s: Math.round(process.uptime()),
+        version: '0.7.0',
+      },
+    };
   });
   router.get('/', async () => ok({ name: 'EduNexa AI API', version: '0.7.0', docs: '/api/health' }));
   for (const register of MODULES) register(router, deps);
