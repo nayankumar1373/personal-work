@@ -2,27 +2,28 @@
 const crypto = require('node:crypto');
 const { ok, created } = require('../../core/http');
 const { E } = require('../../core/errors');
-const { parse, parsePagination, paged, z } = require('../../core/validate');
+const { parse, parseId, parsePagination, paged, z } = require('../../core/validate');
 
 const PLAN_COLUMNS = 'plan_id, name, daily_ai_limit, max_file_mb, price_bdt::float8 AS price_bdt';
 
 const schemas = {
   checkout: z.object({
     plan_id: z.number({ required_error: 'plan_id is required', invalid_type_error: 'plan_id must be a number' }).int().positive(),
-    gateway: z.enum(['SSLCommerz', 'bKash'], { errorMap: () => ({ message: 'gateway must be SSLCommerz or bKash' }) }).default('SSLCommerz'),
+    gateway: z.enum(['SSLCommerz', 'bKash'], { errorMap: () => ({ message: 'gateway must be SSLCommerz or bKash' }) }).default('bKash'),
+  }),
+  bkashSubmit: z.object({
+    transaction_ref: z.string().min(5).max(100),
+    payer_number: z.string().trim().regex(/^01[3-9]\d{8}$/, 'Enter a valid 11-digit Bangladeshi mobile number (e.g., 017XXXXXXXX)'),
+    bkash_trx_id: z.string().trim().min(5, 'Enter a valid Transaction ID').max(50, 'Transaction ID is too long'),
   }),
   callback: z.object({
     transaction_ref: z.string({ required_error: 'transaction_ref is required' }).min(5).max(100),
     status: z.enum(['success', 'failed'], { errorMap: () => ({ message: 'status must be success or failed' }) }),
     signature: z.string({ required_error: 'signature is required' }).regex(/^[a-f0-9]{64}$/, 'signature is not valid'),
   }),
-  sandboxComplete: z.object({
-    transaction_ref: z.string().min(5).max(100),
-    outcome: z.enum(['success', 'failed']).default('success'),
-  }),
 };
 
-module.exports = function planRoutes(router, { db, config, shared, auth }) {
+module.exports = function planRoutes(router, { db, config, shared, auth, admin }) {
   const sign = (ref, status) => crypto.createHmac('sha256', config.paymentWebhookSecret).update(`${ref}|${status}`).digest('hex');
 
   // GET /api/plans (public)
@@ -31,7 +32,7 @@ module.exports = function planRoutes(router, { db, config, shared, auth }) {
     return ok({ data: rows });
   });
 
-  // GET /api/usage  (UC-20, FR-55)
+  // GET /api/usage
   router.get('/api/usage', auth, async (ctx) => {
     const { rows } = await db.query('SELECT app_today()::text AS today');
     return ok({ date: rows[0].today, ...(await shared.getUsage(ctx.user.id)) });
@@ -48,7 +49,7 @@ module.exports = function planRoutes(router, { db, config, shared, auth }) {
     });
   });
 
-  // POST /api/payments/checkout  (UC-15, FR-56): creates a pending subscription and a pending payment
+  // POST /api/payments/checkout : creates a pending subscription and a pending payment
   router.post('/api/payments/checkout', auth, async (ctx) => {
     const input = parse(schemas.checkout, ctx.body);
     const target = (await db.query(`SELECT ${PLAN_COLUMNS} FROM plans WHERE plan_id = $1 AND is_active`, [input.plan_id])).rows[0];
@@ -59,7 +60,6 @@ module.exports = function planRoutes(router, { db, config, shared, auth }) {
 
     const ref = `EDU-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
     const payment = await db.transaction(async (q) => {
-      // abandon older unfinished checkouts of this user
       await q(`UPDATE payments SET status = 'failed'
                 WHERE status = 'pending' AND subscription_id IN
                   (SELECT subscription_id FROM subscriptions WHERE user_id = $1 AND status = 'pending')`, [ctx.user.id]);
@@ -75,14 +75,28 @@ module.exports = function planRoutes(router, { db, config, shared, auth }) {
     return created({
       ...payment,
       plan: target.name,
-      redirect_url: `${config.frontendUrl}/checkout/sandbox?ref=${encodeURIComponent(payment.transaction_ref)}`,
+      redirect_url: `${config.frontendUrl}/checkout?ref=${encodeURIComponent(payment.transaction_ref)}`,
     });
   });
 
-  /**
-   * Applies a payment result. Used by the signed gateway callback and by the
-   * sandbox simulator. Safe to call twice: a finished payment is not changed again.
-   */
+  // POST /api/payments/bkash/submit : user submits bKash sender number & TrxID (remains pending for owner approval)
+  router.post('/api/payments/bkash/submit', auth, async (ctx) => {
+    const input = parse(schemas.bkashSubmit, ctx.body);
+    const { rows } = await db.query(
+      `UPDATE payments p
+          SET payer_number = $1, bkash_trx_id = $2
+         FROM subscriptions s
+        WHERE p.subscription_id = s.subscription_id
+          AND p.transaction_ref = $3
+          AND s.user_id = $4
+          AND p.status = 'pending'
+      RETURNING p.payment_id, p.transaction_ref, p.status, p.payer_number, p.bkash_trx_id`,
+      [input.payer_number, input.bkash_trx_id.toUpperCase(), input.transaction_ref, ctx.user.id],
+    );
+    if (!rows[0]) throw E.notFound('Pending payment');
+    return ok(rows[0]);
+  });
+
   async function applyPaymentResult(ref, status) {
     return db.transaction(async (q) => {
       const found = (await q(
@@ -107,7 +121,7 @@ module.exports = function planRoutes(router, { db, config, shared, auth }) {
     });
   }
 
-  // POST /api/payments/callback : called by the payment gateway (public, signed with HMAC-SHA256)
+  // POST /api/payments/callback
   router.post('/api/payments/callback', async (ctx) => {
     const input = parse(schemas.callback, ctx.body);
     const expected = Buffer.from(sign(input.transaction_ref, input.status), 'hex');
@@ -118,30 +132,52 @@ module.exports = function planRoutes(router, { db, config, shared, auth }) {
     return ok(await applyPaymentResult(input.transaction_ref, input.status));
   });
 
-  // POST /api/payments/sandbox/complete : demo gateway. The sandbox page calls this to "pay" or "fail".
-  router.post('/api/payments/sandbox/complete', auth, async (ctx) => {
-    if (!config.paymentSandbox) throw E.notFound('Route');
-    const input = parse(schemas.sandboxComplete, ctx.body);
-    const own = await db.query(
-      `SELECT 1 FROM payments p JOIN subscriptions s USING (subscription_id)
-        WHERE p.transaction_ref = $1 AND s.user_id = $2`, [input.transaction_ref, ctx.user.id]);
-    if (!own.rowCount) throw E.notFound('Payment');
-    const result = await applyPaymentResult(input.transaction_ref, input.outcome);
-    // the same signed payload a real gateway would send to /callback
-    return ok({ ...result, gateway_signature: sign(input.transaction_ref, input.outcome) });
-  });
-
   // GET /api/payments : own payment history
   router.get('/api/payments', auth, async (ctx) => {
     const pg = parsePagination(ctx.query);
     const [rows, total] = await Promise.all([
       db.query(
         `SELECT p.payment_id, p.transaction_ref, p.amount::float8 AS amount, p.currency, p.gateway, p.status,
-                p.paid_at, p.created_at, pl.name AS plan
+                p.payer_number, p.bkash_trx_id, p.paid_at, p.created_at, pl.name AS plan
            FROM payments p JOIN subscriptions s USING (subscription_id) JOIN plans pl ON pl.plan_id = s.plan_id
           WHERE s.user_id = $1 ORDER BY p.created_at DESC LIMIT $2 OFFSET $3`, [ctx.user.id, pg.limit, pg.offset]),
       db.query(`SELECT count(*) AS n FROM payments p JOIN subscriptions s USING (subscription_id) WHERE s.user_id = $1`, [ctx.user.id]),
     ]);
     return ok(paged(rows.rows, total.rows[0].n, pg));
+  });
+
+  // GET /api/admin/payments : Owner lists all user payments (defaults to pending)
+  router.get('/api/admin/payments', auth, admin, async (ctx) => {
+    const status = ['pending', 'success', 'failed'].includes(ctx.query.status) ? ctx.query.status : 'pending';
+    const { rows } = await db.query(
+      `SELECT p.payment_id, p.transaction_ref, p.amount::float8 AS amount, p.currency, p.gateway, p.status,
+              p.payer_number, p.bkash_trx_id, p.paid_at, p.created_at, pl.name AS plan,
+              u.full_name AS user_name, u.email AS user_email
+         FROM payments p
+         JOIN subscriptions s ON s.subscription_id = p.subscription_id
+         JOIN users u ON u.user_id = s.user_id
+         JOIN plans pl ON pl.plan_id = s.plan_id
+        WHERE p.status = $1
+        ORDER BY p.created_at DESC
+        LIMIT 100`,
+      [status],
+    );
+    return ok({ data: rows });
+  });
+
+  // POST /api/admin/payments/:id/approve : Owner approves payment & upgrades user to Pro
+  router.post('/api/admin/payments/:id/approve', auth, admin, async (ctx) => {
+    const id = parseId(ctx.params.id);
+    const { rows } = await db.query('SELECT transaction_ref FROM payments WHERE payment_id = $1', [id]);
+    if (!rows[0]) throw E.notFound('Payment');
+    return ok(await applyPaymentResult(rows[0].transaction_ref, 'success'));
+  });
+
+  // POST /api/admin/payments/:id/reject : Owner rejects payment
+  router.post('/api/admin/payments/:id/reject', auth, admin, async (ctx) => {
+    const id = parseId(ctx.params.id);
+    const { rows } = await db.query('SELECT transaction_ref FROM payments WHERE payment_id = $1', [id]);
+    if (!rows[0]) throw E.notFound('Payment');
+    return ok(await applyPaymentResult(rows[0].transaction_ref, 'failed'));
   });
 };
