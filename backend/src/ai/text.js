@@ -1,20 +1,21 @@
 'use strict';
-// Text helpers shared by the AI gateway: chunking, tokenising and simple retrieval.
+// Text helpers shared by the AI gateway: multilingual chunking, tokenising and retrieval.
 
 const STOP = new Set(('a an the and or but if then else of to in on at by for with without from into over under about as is are was were be been being ' +
   'this that these those it its they them their he she his her we our you your i me my not no yes do does did done can could should would will shall may might must ' +
   'have has had than so such also very more most less least which who whom whose what when where why how there here each every any all some other another ' +
   'between during before after above below up down out off again further once only own same too just because while both few').split(' '));
 
-const normalise = (t) => String(t || '').replace(/\r/g, '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+const normalise = (t) => String(t || '').normalize('NFC').replace(/\r/g, '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
 
 function tokenize(text) {
-  return (String(text).toLowerCase().match(/[a-z0-9ঀ-৿]{2,}/g) || []).filter((w) => !STOP.has(w));
+  const matches = String(text).toLowerCase().normalize('NFC').match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|[\p{L}\p{N}]{2,}/gu) || [];
+  return matches.filter((w) => !STOP.has(w));
 }
 
 function splitSentences(text) {
-  const parts = normalise(text).replace(/\n+/g, ' ').match(/[^.!?।]+[.!?।]?/g) || [];
-  return parts.map((s) => s.trim()).filter((s) => s.length >= 25 && s.length <= 320);
+  const parts = normalise(text).replace(/\n+/g, ' ').match(/[^.!?।؟。！？]+[.!?।؟。！？]?/g) || [];
+  return parts.map((s) => s.trim()).filter((s) => s.length >= 20 && s.length <= 350);
 }
 
 /** Splits text into pieces of about `size` characters, breaking at paragraph or sentence ends. */
@@ -28,6 +29,7 @@ function chunkText(text, size = 900) {
       let rest = para;
       while (rest.length > size) {
         let cut = rest.lastIndexOf('. ', size);
+        if (cut < size * 0.5) cut = rest.lastIndexOf('। ', size);
         if (cut < size * 0.5) cut = rest.lastIndexOf(' ', size);
         if (cut < size * 0.3) cut = size;
         out.push(rest.slice(0, cut + 1).trim());
@@ -93,7 +95,7 @@ function sampleText(chunks, maxChars = 14000) {
 
 function keywordCounts(text) {
   const m = new Map();
-  for (const w of tokenize(text)) if (w.length >= 4) m.set(w, (m.get(w) || 0) + 1);
+  for (const w of tokenize(text)) if (w.length >= 2) m.set(w, (m.get(w) || 0) + 1);
   return m;
 }
 
